@@ -7,7 +7,7 @@ Blood's own `audio` package synthesizes sound and `flac` stores it, but neither 
 ## Install
 
 ```sh
-blood pkg add https://github.com/OWNER/blood-wave --tag v0.1.0 --name wave --allow-ffi
+blood pkg add https://github.com/bchan930/blood-wave --tag v0.1.0 --name wave --allow-ffi
 ```
 
 - `--name wave` is needed: Blood does not allow the `-` of the repository's name in a fetched package's name.
@@ -16,7 +16,7 @@ blood pkg add https://github.com/OWNER/blood-wave --tag v0.1.0 --name wave --all
 This adds to your `package.blood`:
 
 ```blood
-deps: [Dep { name: "wave", source: .Git { url: "https://github.com/OWNER/blood-wave", tag: "v0.1.0" }, allow_ffi: true }]
+deps: [Dep { name: "wave", source: .Git { url: "https://github.com/bchan930/blood-wave", tag: "v0.1.0" }, allow_ffi: true }]
 ```
 
 If another of your dependencies uses `wave`, approve it with `Grant { via: ["that_package", "wave"], allow_ffi: true }` in `grants`.
