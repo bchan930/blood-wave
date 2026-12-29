@@ -1,0 +1,36 @@
+/// Prints how loud the default input is, once a second. Nothing it hears is kept.
+namespace examples.meter
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, wave.WinMM, wave.Driver.Windows } {
+        let args: Vec<str> = std.os.args()
+        let seconds: u64 = if args.is_empty() { 5 } else { std.num.parse_u64(args[0]) ?? 5 }
+        try { listen(seconds)?; 0 } catch {
+            wave.Error { reason, code } => {
+                std.sys.Stdio.eprintln(wave.Error.message(.{ reason, code }))
+                1
+            }
+            _ => ?
+        }
+    }
+}
+
+fn listen(seconds: u64) needs { wave.Driver, std.sys.Stdio } fails { wave.Error, std.sys.IoError } {
+    let format: wave.Format = .{ sample_rate: 48000, channels: 1, block_frames: 480 }
+    let input: wave.Capture = wave.Capture.open(.None, format)?
+    defer input.close()
+    let from: u64 = std.perf.now_ns()
+    let total: u64 = 0
+    for second in 1..=seconds {
+        let heard: Vec<i16> = []
+        while std.perf.now_ns() - from < second * 1000000000 {
+            if input.read()? is .Some(block) {
+                total += 1
+                for s in block { heard.push(s) }
+            } else { wave.pause(2) }
+        }
+        let l: wave.Level = wave.level(heard)
+        std.sys.Stdio.write_out("rms ${l.rms.to_i64()} dBFS, peak ${l.peak.to_i64()} dBFS\n")?
+    }
+    std.sys.Stdio.write_out("$total blocks, ${seconds * 100} expected\n")?
+}

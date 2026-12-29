@@ -1,0 +1,33 @@
+/// Live audio input and output: 16-bit PCM blocks from a microphone or line-in, and to the speakers.
+Package {
+    name: "wave"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "GlobalAlloc",
+            "GlobalFree",
+            "RtlMoveMemory",
+            "Sleep",
+            "waveInAddBuffer",
+            "waveInClose",
+            "waveInGetDevCapsW",
+            "waveInGetNumDevs",
+            "waveInOpen",
+            "waveInPrepareHeader",
+            "waveInReset",
+            "waveInStart",
+            "waveInUnprepareHeader",
+            "waveOutClose",
+            "waveOutGetDevCapsW",
+            "waveOutGetNumDevs",
+            "waveOutOpen",
+            "waveOutPrepareHeader",
+            "waveOutReset",
+            "waveOutUnprepareHeader",
+            "waveOutWrite",
+        ]
+        windows: Link { libs: ["winmm", "kernel32"] }
+    }
+}

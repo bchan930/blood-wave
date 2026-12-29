@@ -1,0 +1,6 @@
+/// Small programs that use `wave`.
+Package {
+    name: "examples"
+    entry: "examples.devices.main"
+    deps: [Dep { name: "wave", source: .Path { path: ".." }, allow_ffi: true }]
+}

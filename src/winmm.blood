@@ -1,0 +1,176 @@
+/// The Windows driver: the classic `winmm` wave API. Polled, so Windows never calls into Blood.
+namespace wave
+
+const HEADER: u64 = 48
+const DONE: u32 = 1
+const IN_QUEUE: u32 = 16
+const DEFAULT_DEVICE: u32 = 0xffffffff
+
+pub extern service WinMM {
+    priv fn in_count() -> u32 = "waveInGetNumDevs";
+    priv fn in_caps(id: u64, @ptr mut caps: [u16], size: u32) -> u32 = "waveInGetDevCapsW";
+    priv fn in_open(@ptr mut handle: [u64], id: u32, @ptr format: [u16], callback: u64, instance: u64, flags: u32) -> u32 = "waveInOpen";
+    priv fn in_prepare(h: u64, header: u64, size: u32) -> u32 = "waveInPrepareHeader";
+    priv fn in_unprepare(h: u64, header: u64, size: u32) -> u32 = "waveInUnprepareHeader";
+    priv fn in_add(h: u64, header: u64, size: u32) -> u32 = "waveInAddBuffer";
+    priv fn in_start(h: u64) -> u32 = "waveInStart";
+    priv fn in_reset(h: u64) -> u32 = "waveInReset";
+    priv fn in_close(h: u64) -> u32 = "waveInClose";
+    priv fn out_count() -> u32 = "waveOutGetNumDevs";
+    priv fn out_caps(id: u64, @ptr mut caps: [u16], size: u32) -> u32 = "waveOutGetDevCapsW";
+    priv fn out_open(@ptr mut handle: [u64], id: u32, @ptr format: [u16], callback: u64, instance: u64, flags: u32) -> u32 = "waveOutOpen";
+    priv fn out_prepare(h: u64, header: u64, size: u32) -> u32 = "waveOutPrepareHeader";
+    priv fn out_unprepare(h: u64, header: u64, size: u32) -> u32 = "waveOutUnprepareHeader";
+    priv fn out_write(h: u64, header: u64, size: u32) -> u32 = "waveOutWrite";
+    priv fn out_reset(h: u64) -> u32 = "waveOutReset";
+    priv fn out_close(h: u64) -> u32 = "waveOutClose";
+    priv fn alloc(flags: u32, n: u64) -> u64 = "GlobalAlloc";
+    priv fn free(memory: u64) -> u64 = "GlobalFree";
+    priv fn put_words(to: u64, @ptr from: [u32], n: u64) = "RtlMoveMemory";
+    priv fn get_words(@ptr mut to: [u32], from: u64, n: u64) = "RtlMoveMemory";
+    priv fn put_sound(to: u64, @ptr from: [i16], n: u64) = "RtlMoveMemory";
+    priv fn get_sound(@ptr mut to: [i16], from: u64, n: u64) = "RtlMoveMemory";
+    priv fn sleep(ms: u32) = "Sleep";
+}
+
+/// `WAVEHDR` on 64-bit Windows. It lives in memory Windows holds on to, so it is read and written there by offset;
+/// this type is what the offsets are checked against.
+@repr(C) @derive(Copy)
+struct WaveHeader {
+    data: u64
+    length: u32
+    recorded: u32
+    user: u64
+    flags: u32
+    loops: u32
+    following: u64
+    reserved: u64
+}
+
+const LENGTH_AT: u64 = 8
+const RECORDED_AT: u64 = 12
+const FLAGS_AT: u64 = 24
+
+/// `WAVEFORMATEX`, packed to 18 bytes: a C struct of the same fields would be padded to 20, so it goes as 16-bit words.
+fn wave_format(f: Format) -> [u16; 9] {
+    let bytes_a_second: u32 = f.sample_rate * f.channels * 2
+    [1, f.channels.to_u16(), low(f.sample_rate), high(f.sample_rate), low(bytes_a_second), high(bytes_a_second), (f.channels * 2).to_u16(), 16, 0]
+}
+
+fn low(n: u32) -> u16 { (n & 0xffff).to_u16() }
+
+fn high(n: u32) -> u16 { (n >> 16).to_u16() }
+
+/// The device's name out of `WAVEINCAPSW` or `WAVEOUTCAPSW`: up to 32 UTF-16 units, 8 bytes in.
+fn caps_name(caps: [u16]) -> str fails { std.sys.Utf16Invalid } {
+    let n: u64 = 4
+    while n < 36 && caps[n] != 0 { n += 1 }
+    std.sys.utf16_slice_to_utf8(caps[4..n])?
+}
+
+fn reason_of(code: u32) -> Reason {
+    match code {
+        2 => .NoDevice
+        4 => .InUse
+        5 | 6 => .Disconnected
+        32 => .BadFormat
+        _ => .Other
+    }
+}
+
+fn ok(code: u32) fails { Error } {
+    if code != 0 { fail Error { reason: reason_of(code), code } }
+}
+
+fn header_at(ring: Ring, block: u64) -> u64 { ring.headers + block * HEADER }
+
+fn word_at(address: u64) -> u32 needs { WinMM } {
+    let word: [u32; 1] = [0]
+    WinMM.get_words(mut word, address, 4)
+    word[0]
+}
+
+fn release(ring: Ring) needs { WinMM } {
+    let is_input: bool = ring.direction == .Input
+    let _ = if is_input { WinMM.in_reset(ring.handle) } else { WinMM.out_reset(ring.handle) }
+    let is_ours: bool = true
+    // (No headers if memory ran out while opening.)
+    for i in 0..(if ring.headers == 0 { 0 } else { BLOCKS }) {
+        let at: u64 = header_at(ring, i)
+        let code: u32 = if is_input { WinMM.in_unprepare(ring.handle, at, 48) } else { WinMM.out_unprepare(ring.handle, at, 48) }
+        // 33: Windows still uses this block. Better to leak it than to free it under its hands.
+        if code == 33 { is_ours = false }
+    }
+    let _ = if is_input { WinMM.in_close(ring.handle) } else { WinMM.out_close(ring.handle) }
+    if is_ours {
+        let _ = WinMM.free(ring.headers)
+        let _ = WinMM.free(ring.sound)
+    }
+}
+
+pub layer Driver.Windows: Driver needs { WinMM } {
+    fn count(direction: Direction) -> u32 {
+        if direction == .Input { WinMM.in_count() } else { WinMM.out_count() }
+    }
+
+    fn name(direction: Direction, index: u32) -> str fails { Error } {
+        // The structs are 80 and 84 bytes.
+        let caps: [u16; 42] = [0; 42]
+        ok(if direction == .Input { WinMM.in_caps(index.to_u64(), mut caps, 80) } else { WinMM.out_caps(index.to_u64(), mut caps, 84) })?
+        caps_name(caps) catch { std.sys.Utf16Invalid { .. } => "Device $index" }
+    }
+
+    fn open(direction: Direction, device: Option<u32>, format: Format) -> Ring fails { Error } {
+        let id: u32 = device ?? DEFAULT_DEVICE
+        let handle: [u64; 1] = [0]
+        let words: [u16; 9] = wave_format(format)
+        ok(if direction == .Input { WinMM.in_open(mut handle, id, words, 0, 0, 0) } else { WinMM.out_open(mut handle, id, words, 0, 0, 0) })?
+        let ring: Ring = .{ direction, handle: handle[0], headers: WinMM.alloc(0x40, HEADER * BLOCKS), sound: WinMM.alloc(0x40, format.block_bytes() * BLOCKS), block_bytes: format.block_bytes() }
+        let code: u32 = if ring.headers == 0 || ring.sound == 0 { 7 } else { 0 }
+        if code == 0 {
+            for i in 0..BLOCKS {
+                let data: u64 = ring.sound + i * ring.block_bytes
+                let at: u64 = header_at(ring, i)
+                WinMM.put_words(at, [(data & 0xffffffff).to_u32(), (data >> 32).to_u32(), ring.block_bytes.to_u32()], 12)
+                code = std.num.max(code, if direction == .Input { WinMM.in_prepare(ring.handle, at, 48) } else { WinMM.out_prepare(ring.handle, at, 48) })
+            }
+        }
+        if code != 0 {
+            release(ring)
+            ok(code)?
+        }
+        ring
+    }
+
+    fn start(ring: Ring) fails { Error } {
+        for i in 0..BLOCKS { ok(WinMM.in_add(ring.handle, header_at(ring, i), 48))? }
+        ok(WinMM.in_start(ring.handle))?
+    }
+
+    fn is_done(ring: Ring, block: u64) -> bool {
+        let flags: u32 = word_at(header_at(ring, block) + FLAGS_AT)
+        // A block to play is also free before its first use, when it is not marked done.
+        if ring.direction == .Input { flags & DONE != 0 } else { flags & IN_QUEUE == 0 }
+    }
+
+    fn take(ring: Ring, block: u64, mut to: [i16]) -> u64 {
+        let recorded: u64 = word_at(header_at(ring, block) + RECORDED_AT).to_u64()
+        let n: u64 = std.num.min(std.num.min(recorded, ring.block_bytes) / 2, to.len())
+        WinMM.get_sound(mut to, ring.sound + block * ring.block_bytes, n * 2)
+        n
+    }
+
+    fn recycle(ring: Ring, block: u64) fails { Error } { ok(WinMM.in_add(ring.handle, header_at(ring, block), 48))? }
+
+    fn play(ring: Ring, block: u64, samples: [i16]) fails { Error } {
+        let bytes: u64 = std.num.min(samples.len() * 2, ring.block_bytes)
+        let at: u64 = header_at(ring, block)
+        WinMM.put_sound(ring.sound + block * ring.block_bytes, samples, bytes)
+        WinMM.put_words(at + LENGTH_AT, [bytes.to_u32()], 4)
+        ok(WinMM.out_write(ring.handle, at, 48))?
+    }
+
+    fn close(ring: Ring) { release(ring) }
+
+    fn pause(ms: u32) { WinMM.sleep(ms) }
+}

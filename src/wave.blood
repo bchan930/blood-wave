@@ -1,0 +1,180 @@
+/// Live audio input and output. `Capture` and `Playback` hold the logic; a `Driver` layer talks to the system.
+namespace wave
+
+/// How many blocks each stream keeps in flight.
+pub const BLOCKS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Input, Output }
+
+@derive(Eq, Show)
+pub struct Device { pub index: u32, pub name: str }
+
+/// 16-bit signed PCM. With two channels, samples alternate left and right.
+@derive(Copy, Eq, Show)
+pub struct Format { pub sample_rate: u32, pub channels: u32, pub block_frames: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Reason { NoDevice, BadFormat, InUse, Disconnected, TimedOut, Other }
+
+/// `code` is the system's own number (`MMRESULT` on Windows), or 0 if this library refused first.
+@derive(Copy, Eq, Show)
+pub struct Error { pub reason: Reason, pub code: u32 }
+
+pub fn Error.message(e: Error) -> str {
+    let words: str = match e.reason {
+        .NoDevice => "no such audio device"
+        .BadFormat => "the audio format is not supported"
+        .InUse => "the audio device is in use by another program"
+        .Disconnected => "the audio device is not available any more"
+        .TimedOut => "the audio device stopped playing"
+        .Other => "the audio system reported an error"
+    }
+    if e.code == 0 { words } else { "$words (code ${e.code})" }
+}
+
+/// Samples in one block, over all channels.
+pub fn Format.block_samples(f: Format) -> u64 { f.block_frames.to_u64() * f.channels.to_u64() }
+
+pub fn Format.block_bytes(f: Format) -> u64 { f.block_samples() * 2 }
+
+/// How long one block lasts.
+pub fn Format.block_ms(f: Format) -> f64 { f.block_frames.to_f64() * 1000.0 / f.sample_rate.to_f64() }
+
+/// 1 or 2 channels, 8000 to 192000 frames a second, 1 to 65536 frames a block.
+pub fn Format.is_valid(f: Format) -> bool {
+    f.channels >= 1 && f.channels <= 2 && f.sample_rate >= 8000 && f.sample_rate <= 192000 && f.block_frames >= 1 && f.block_frames <= 65536
+}
+
+/// An open device with its ring of blocks. Only a `Driver` looks inside.
+@derive(Copy)
+pub struct Ring { pub direction: Direction, pub handle: u64, pub headers: u64, pub sound: u64, pub block_bytes: u64 }
+
+/// What a platform has to offer. Another platform is another layer; nothing else changes.
+pub service Driver {
+    fn count(direction: Direction) -> u32;
+    fn name(direction: Direction, index: u32) -> str fails { Error };
+    /// Opens a device (`.None`: the system's default) with `BLOCKS` empty blocks. A recording has not started yet.
+    fn open(direction: Direction, device: Option<u32>, format: Format) -> Ring fails { Error };
+    /// Hands every block to the device and starts to record.
+    fn start(ring: Ring) fails { Error };
+    /// Whether the device has finished with this block.
+    fn is_done(ring: Ring, block: u64) -> bool;
+    /// Copies a recorded block out and returns the number of samples.
+    fn take(ring: Ring, block: u64, mut to: [i16]) -> u64;
+    /// Gives a recorded block back to be filled again.
+    fn recycle(ring: Ring, block: u64) fails { Error };
+    /// Queues samples to play, at most one block of them.
+    fn play(ring: Ring, block: u64, samples: [i16]) fails { Error };
+    /// Stops at once and frees everything.
+    fn close(ring: Ring);
+    fn pause(ms: u32);
+}
+
+pub fn input_devices() -> Vec<Device> needs { Driver } { devices(.Input) }
+
+pub fn output_devices() -> Vec<Device> needs { Driver } { devices(.Output) }
+
+fn devices(direction: Direction) -> Vec<Device> needs { Driver } {
+    let out: Vec<Device> = []
+    for i in 0..Driver.count(direction) {
+        // A device can vanish between the count and the question; keep its number.
+        let name: str = Driver.name(direction, i) catch { Error { .. } => "Device $i" }
+        out.push(.{ index: i, name })
+    }
+    out
+}
+
+/// Sound coming in. It is `linear`: the compiler refuses a program that forgets to `close` it.
+pub linear struct Capture { priv ring: Ring, priv format: Format, priv next: u64 }
+
+/// Opens an input device (`.None`: the system's default) and starts to record.
+pub fn Capture.open(device: Option<u32>, format: Format) -> Capture needs { Driver } fails { Error } {
+    let ring: Ring = open_ring(.Input, device, format)?
+    try { Driver.start(ring)? } catch {
+        Error { reason, code } => {
+            Driver.close(ring)
+            fail Error { reason, code }
+        }
+    }
+    Capture { ring, format, next: 0 }
+}
+
+/// The next recorded block, or `.None` if it is not complete yet. Never waits.
+/// After a failure (the device was unplugged, say) all that is left to do is `close`.
+pub fn Capture.read(mut c: Capture) -> Option<Vec<i16>> needs { Driver } fails { Error } {
+    if !Driver.is_done(c.ring, c.next) { return .None }
+    let out: Vec<i16> = Vec.filled<i16>(c.format.block_samples(), 0)
+    let n: u64 = Driver.take(c.ring, c.next, mut out.items.slice_mut(0, c.format.block_samples()))
+    Driver.recycle(c.ring, c.next)?
+    c.next = (c.next + 1) % BLOCKS
+    while out.len() > n { let _ = out.pop() ?? 0 }
+    .Some(out)
+}
+
+pub fn Capture.format(c: Capture) -> Format { c.format }
+
+pub fn Capture.close(move c: Capture) needs { Driver } {
+    let Capture { ring, format: _, next: _ } = c
+    Driver.close(ring)
+}
+
+/// Sound going out. `linear`, like `Capture`.
+pub linear struct Playback { priv ring: Ring, priv format: Format, priv next: u64 }
+
+/// Opens an output device (`.None`: the system's default). It is silent until the first `write`.
+pub fn Playback.open(device: Option<u32>, format: Format) -> Playback needs { Driver } fails { Error } {
+    let ring: Ring = open_ring(.Output, device, format)?
+    Playback { ring, format, next: 0 }
+}
+
+/// How many blocks can be written right now.
+pub fn Playback.writable(p: Playback) -> u64 needs { Driver } {
+    let n: u64 = 0
+    while n < BLOCKS && Driver.is_done(p.ring, (p.next + n) % BLOCKS) { n += 1 }
+    n
+}
+
+/// Queues as many samples as fit and returns how many it took. Never waits.
+/// Every call starts a new block, so write whole blocks; only the last one of a sound should be short.
+/// Samples that do not fill a frame (an odd one in stereo) are not taken.
+pub fn Playback.write(mut p: Playback, samples: [i16]) -> u64 needs { Driver } fails { Error } {
+    let whole: u64 = samples.len() - samples.len() % p.format.channels.to_u64()
+    let sent: u64 = 0
+    while sent < whole && Driver.is_done(p.ring, p.next) {
+        let n: u64 = std.num.min(whole - sent, p.format.block_samples())
+        Driver.play(p.ring, p.next, samples[sent..sent + n])?
+        p.next = (p.next + 1) % BLOCKS
+        sent += n
+    }
+    sent
+}
+
+/// Waits until everything written has been played.
+pub fn Playback.drain(p: Playback) needs { Driver } fails { Error } {
+    // Longer than the whole ring lasts, so only a dead device gets there.
+    let left: i64 = (p.format.block_ms() * BLOCKS.to_f64()).to_i64() + 2000
+    while p.writable() < BLOCKS {
+        if left <= 0 { fail Error { reason: .TimedOut, code: 0 } }
+        Driver.pause(5)
+        left -= 5
+    }
+}
+
+pub fn Playback.format(p: Playback) -> Format { p.format }
+
+/// Stops at once. Call `drain` first to hear the end.
+pub fn Playback.close(move p: Playback) needs { Driver } {
+    let Playback { ring, format: _, next: _ } = p
+    Driver.close(ring)
+}
+
+fn open_ring(direction: Direction, device: Option<u32>, format: Format) -> Ring needs { Driver } fails { Error } {
+    if !format.is_valid() { fail Error { reason: .BadFormat, code: 0 } }
+    let n: u32 = Driver.count(direction)
+    if n == 0 || (device ?? 0) >= n { fail Error { reason: .NoDevice, code: 0 } }
+    Driver.open(direction, device, format)?
+}
+
+/// Lets a program breathe between polls.
+pub fn pause(ms: u32) needs { Driver } { Driver.pause(ms) }

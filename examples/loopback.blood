@@ -1,0 +1,28 @@
+/// Plays what the default input hears. Use headphones: with speakers and a microphone it howls.
+namespace examples.loopback
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, wave.WinMM, wave.Driver.Windows } {
+        let args: Vec<str> = std.os.args()
+        let seconds: u64 = if args.is_empty() { 5 } else { std.num.parse_u64(args[0]) ?? 5 }
+        try { pass_through(seconds)?; 0 } catch {
+            e => {
+                std.sys.Stdio.eprintln(e.message())
+                1
+            }
+        }
+    }
+}
+
+fn pass_through(seconds: u64) needs { wave.Driver } fails { wave.Error } {
+    let format: wave.Format = .{ sample_rate: 48000, channels: 1, block_frames: 480 }
+    let input: wave.Capture = wave.Capture.open(.None, format)?
+    defer input.close()
+    let output: wave.Playback = wave.Playback.open(.None, format)?
+    defer output.close()
+    let from: u64 = std.perf.now_ns()
+    while std.perf.now_ns() - from < seconds * 1000000000 {
+        // A block that finds no room is dropped: better a gap than a growing delay.
+        if input.read()? is .Some(block) { let _ = output.write(block)? } else { wave.pause(1) }
+    }
+}

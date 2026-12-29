@@ -1,0 +1,11 @@
+/// Lists the inputs and outputs.
+namespace examples.devices
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, wave.WinMM, wave.Driver.Windows } {
+        std.sys.Stdio.write_out("Inputs\n")?
+        for d in wave.input_devices() { std.sys.Stdio.write_out("  ${d.index}: ${d.name}\n")? }
+        std.sys.Stdio.write_out("Outputs\n")?
+        for d in wave.output_devices() { std.sys.Stdio.write_out("  ${d.index}: ${d.name}\n")? }
+    }
+}

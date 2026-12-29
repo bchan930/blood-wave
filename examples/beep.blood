@@ -1,0 +1,35 @@
+/// Plays a quiet 440 Hz tone for a second.
+namespace examples.beep
+
+const PI: f64 = 3.141592653589793
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, wave.WinMM, wave.Driver.Windows } {
+        try { beep()?; 0 } catch {
+            wave.Error { reason, code } => {
+                std.sys.Stdio.eprintln(wave.Error.message(.{ reason, code }))
+                1
+            }
+            _ => ?
+        }
+    }
+}
+
+fn beep() needs { wave.Driver, std.sys.Stdio } fails { wave.Error, std.sys.IoError } {
+    let format: wave.Format = .{ sample_rate: 48000, channels: 1, block_frames: 480 }
+    let tone: Vec<i16> = []
+    for i in 0..48000 {
+        // A tenth of full volume, with 10 ms of fade at both ends so that it does not click.
+        let edge: f64 = std.num.min(std.num.min(i, 47999 - i), 480).to_f64() / 480.0
+        tone.push((std.f64.sin(i.to_f64() * 440.0 * 2.0 * PI / 48000.0) * 3276.0 * edge).to_i16())
+    }
+    let output: wave.Playback = wave.Playback.open(.None, format)?
+    defer output.close()
+    let sent: u64 = 0
+    while sent < tone.len() {
+        sent += output.write(tone[sent..tone.len()])?
+        wave.pause(5)
+    }
+    output.drain()?
+    std.sys.Stdio.write_out("${sent / format.block_samples()} blocks played\n")?
+}

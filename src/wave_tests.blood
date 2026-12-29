@@ -1,0 +1,181 @@
+namespace wave
+
+const VOICE: Format = Format { sample_rate: 48000, channels: 1, block_frames: 480 }
+
+/// A machine without sound.
+layer Driver.Deaf: Driver {
+    fn count(direction: Direction) -> u32 { 0 }
+    fn name(direction: Direction, index: u32) -> str fails { Error } { fail Error { reason: .NoDevice, code: 2 } }
+    fn open(direction: Direction, device: Option<u32>, format: Format) -> Ring fails { Error } { fail Error { reason: .NoDevice, code: 2 } }
+    fn start(ring: Ring) fails { Error } {}
+    fn is_done(ring: Ring, block: u64) -> bool { false }
+    fn take(ring: Ring, block: u64, mut to: [i16]) -> u64 { 0 }
+    fn recycle(ring: Ring, block: u64) fails { Error } {}
+    fn play(ring: Ring, block: u64, samples: [i16]) fails { Error } {}
+    fn close(ring: Ring) {}
+    fn pause(ms: u32) {}
+}
+
+/// Two devices, the second without a name. Block `i` holds `i + 1` samples of value `i`; blocks from 3 on are not done.
+layer Driver.Fake: Driver {
+    fn count(direction: Direction) -> u32 { 2 }
+    fn name(direction: Direction, index: u32) -> str fails { Error } {
+        if index == 1 { fail Error { reason: .Disconnected, code: 6 } }
+        "Line in"
+    }
+    fn open(direction: Direction, device: Option<u32>, format: Format) -> Ring fails { Error } {
+        .{ direction, handle: 1, headers: 0, sound: 0, block_bytes: format.block_bytes() }
+    }
+    fn start(ring: Ring) fails { Error } {}
+    fn is_done(ring: Ring, block: u64) -> bool { block < 3 }
+    fn take(ring: Ring, block: u64, mut to: [i16]) -> u64 {
+        for i in 0..block + 1 { to[i] = block.to_i16() }
+        block + 1
+    }
+    fn recycle(ring: Ring, block: u64) fails { Error } { if block == 2 { fail Error { reason: .Disconnected, code: 6 } } }
+    fn play(ring: Ring, block: u64, samples: [i16]) fails { Error } {}
+    fn close(ring: Ring) {}
+    fn pause(ms: u32) {}
+}
+
+fn near(a: f64, b: f64) -> bool { a - b < 0.01 && b - a < 0.01 }
+
+test "block sizes" {
+    let stereo: Format = .{ sample_rate: 44100, channels: 2, block_frames: 441 }
+    assert VOICE.block_samples() == 480
+    assert VOICE.block_bytes() == 960
+    assert near(VOICE.block_ms(), 10.0)
+    assert stereo.block_samples() == 882
+    assert stereo.block_bytes() == 1764
+    assert near(stereo.block_ms(), 10.0)
+}
+
+test "formats we refuse" {
+    assert VOICE.is_valid()
+    assert !(Format { sample_rate: 48000, channels: 0, block_frames: 480 }).is_valid()
+    assert !(Format { sample_rate: 48000, channels: 3, block_frames: 480 }).is_valid()
+    assert !(Format { sample_rate: 0, channels: 1, block_frames: 480 }).is_valid()
+    assert !(Format { sample_rate: 48000, channels: 1, block_frames: 0 }).is_valid()
+}
+
+test "levels" {
+    assert level([]).rms == SILENCE
+    assert level([0, 0]).peak == SILENCE
+    assert near(level([-32768, -32768]).rms, 0.0)
+    assert near(level([16384, -16384]).rms, -6.02)
+    assert near(level([16384, 0]).peak, -6.02)
+    assert near(level([16384, 0]).rms, -9.03)
+    assert near(dbfs(0.1), -20.0)
+}
+
+test "WAVEFORMATEX is 18 bytes" {
+    assert std.mem.size_of<[u16; 9]>() == 18
+    let w: [u16; 9] = wave_format(.{ sample_rate: 48000, channels: 2, block_frames: 480 })
+    assert w[0] == 1
+    assert w[1] == 2
+    assert w[2].to_u32() + w[3].to_u32() * 65536 == 48000
+    assert w[4].to_u32() + w[5].to_u32() * 65536 == 192000
+    assert w[6] == 4
+    assert w[7] == 16
+    assert w[8] == 0
+}
+
+test "a rate above 65535 keeps its high word" {
+    let w: [u16; 9] = wave_format(.{ sample_rate: 96000, channels: 1, block_frames: 480 })
+    assert w[2] == 30464
+    assert w[3] == 1
+}
+
+@repr(C) @derive(Copy)
+struct UpToRecorded { data: u64, length: u32, recorded: u32 }
+
+@repr(C) @derive(Copy)
+struct UpToUser { data: u64, length: u32, recorded: u32, user: u64 }
+
+test "WAVEHDR is 48 bytes and its fields are where we look" {
+    assert std.mem.size_of<WaveHeader>() == HEADER
+    assert std.mem.align_of<WaveHeader>() == 8
+    // Fields in order: each starts where the ones before it end.
+    assert std.mem.size_of<UpToRecorded>() == RECORDED_AT + 4
+    assert LENGTH_AT == std.mem.size_of<u64>()
+    assert RECORDED_AT == LENGTH_AT + 4
+    assert std.mem.size_of<UpToUser>() == FLAGS_AT
+}
+
+test "device names become UTF-8" {
+    let caps: [u16; 42] = [0; 42]
+    caps[0] = 77 // (the maker's number is not part of the name)
+    caps[4] = 0x4d
+    caps[5] = 0xe9
+    caps[6] = 0xd83c
+    caps[7] = 0xdfb8
+    assert caps_name(caps)? == "Mé🎸"
+    for i in 4..42 { caps[i] = 0x41 }
+    assert caps_name(caps)?.len() == 32
+    caps[4] = 0xd800
+    assert (caps_name(caps) catch { std.sys.Utf16Invalid { .. } => "broken" }) == "broken"
+}
+
+test "errors say what happened" {
+    assert Error.message(.{ reason: reason_of(4), code: 4 }) == "the audio device is in use by another program (code 4)"
+    assert Error.message(.{ reason: reason_of(32), code: 32 }) == "the audio format is not supported (code 32)"
+    assert Error.message(.{ reason: .NoDevice, code: 0 }) == "no such audio device"
+    assert reason_of(2) == .NoDevice
+    assert reason_of(6) == .Disconnected
+    assert reason_of(11) == .Other
+}
+
+fn refusal(device: Option<u32>, format: Format) -> Option<Reason> needs { Driver } {
+    try {
+        let c: Capture = Capture.open(device, format)?
+        c.close()
+        .None
+    } catch { Error { reason, .. } => .Some(reason) }
+}
+
+test "a machine without sound" {
+    provide { Driver.Deaf } {
+        assert input_devices().is_empty()
+        assert refusal(.None, VOICE) == .Some(.NoDevice)
+    }
+}
+
+test "opening checks device and format first" {
+    provide { Driver.Fake } {
+        assert refusal(.Some(1), VOICE) == .None
+        assert refusal(.Some(2), VOICE) == .Some(.NoDevice)
+        assert refusal(.None, .{ sample_rate: 48000, channels: 9, block_frames: 480 }) == .Some(.BadFormat)
+        assert output_devices() == [Device { index: 0, name: "Line in" }, Device { index: 1, name: "Device 1" }]
+    }
+}
+
+test "capture reads blocks in order and reports a lost device" {
+    provide { Driver.Fake } {
+        let c: Capture = Capture.open(.None, VOICE)?
+        let first: Option<Vec<i16>> = c.read() ?? .None
+        let second: Option<Vec<i16>> = c.read() ?? .None
+        let third: str = try {
+            let _ = c.read()?
+            "fine"
+        } catch { e => e.message() }
+        c.close()
+        assert first == .Some([0])
+        assert second == .Some([1, 1])
+        assert third == "the audio device is not available any more (code 6)"
+    }
+}
+
+test "playback takes whole frames, as many as fit" {
+    provide { Driver.Fake } {
+        let p: Playback = Playback.open(.None, .{ sample_rate: 48000, channels: 2, block_frames: 10 })?
+        let free: u64 = p.writable()
+        let odd: u64 = p.write([1, 2, 3]) ?? 99
+        let rest: u64 = p.write(Vec.filled<i16>(100, 0)) ?? 99
+        let left: u64 = p.writable()
+        p.close()
+        assert free == 3
+        assert odd == 2
+        assert rest == 40
+        assert left == 0
+    }
+}
