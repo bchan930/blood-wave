@@ -1,5 +1,7 @@
 # blood-wave
 
+[![BloodPkg](https://bloodpkg.org/badge/bchan930/blood-wave.svg)](https://bloodpkg.org/pkg/bchan930/blood-wave/)
+
 Live audio for [Blood](https://github.com/anomalyco/blood): read a microphone or line-in, and play sound, in blocks of 16-bit samples.
 
 Blood's own `audio` package synthesizes sound and `flac` stores it, but neither talks to a sound card. This package does, on Windows for now, through the `winmm` wave API. It was written for Blood 0.0.25.
